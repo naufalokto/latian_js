@@ -1,0 +1,8 @@
+# Trunk – linter & formatter (https://trunk.io)
+# Setup: curl https://get.trunk.io -fsSL | bash && trunk init
+# Jalankan: trunk check (lint), trunk fmt (format)
+version: 0.1
+lint:
+  enabled:
+    - eslint
+    - prettier

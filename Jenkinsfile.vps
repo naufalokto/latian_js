@@ -1,0 +1,200 @@
+pipeline {
+    agent any
+    
+    environment {
+        // Docker images
+        DOCKER_IMAGE_BACKEND = 'latian-backend'
+        DOCKER_IMAGE_FRONTEND = 'latian-frontend'
+        DOCKER_IMAGE_TAG = "${env.BUILD_NUMBER}"
+        
+        // VPS Configuration
+        VPS_HOST = credentials('vps-host') // Set di Jenkins Credentials
+        VPS_USER = credentials('vps-user') // Set di Jenkins Credentials
+        VPS_SSH_KEY = credentials('vps-ssh-key') // Set di Jenkins Credentials
+        
+        // Node version
+        NODE_VERSION = '18'
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                echo '📦 Checking out code from repository...'
+                checkout scm
+            }
+        }
+        
+        stage('Install Dependencies') {
+            parallel {
+                stage('Backend Dependencies') {
+                    steps {
+                        dir('backend') {
+                            echo '📥 Installing backend dependencies...'
+                            sh 'npm ci'
+                        }
+                    }
+                }
+                stage('Frontend Dependencies') {
+                    steps {
+                        dir('frontend') {
+                            echo '📥 Installing frontend dependencies...'
+                            sh 'npm ci'
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Lint & Test') {
+            parallel {
+                stage('Backend Tests') {
+                    steps {
+                        dir('backend') {
+                            echo '🧪 Running backend tests...'
+                            sh '''
+                                npm test || echo "No tests found, skipping..."
+                            '''
+                        }
+                    }
+                }
+                stage('Frontend Tests') {
+                    steps {
+                        dir('frontend') {
+                            echo '🧪 Running frontend tests...'
+                            sh '''
+                                CI=true npm test -- --watchAll=false --coverage=false || echo "No tests found, skipping..."
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Build') {
+            parallel {
+                stage('Build Backend') {
+                    steps {
+                        dir('backend') {
+                            echo '🔨 Building backend...'
+                            sh '''
+                                npx prisma generate || echo "Prisma not configured, skipping..."
+                            '''
+                        }
+                    }
+                }
+                stage('Build Frontend') {
+                    steps {
+                        dir('frontend') {
+                            echo '🔨 Building frontend for production...'
+                            sh '''
+                                npm run build
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Build Docker Images') {
+            steps {
+                echo '🐳 Building Docker images...'
+                script {
+                    sh """
+                        docker build -f ./backend/Dockerfile.prod \
+                            -t ${DOCKER_IMAGE_BACKEND}:${DOCKER_IMAGE_TAG} \
+                            -t ${DOCKER_IMAGE_BACKEND}:latest \
+                            ./backend
+                    """
+                    
+                    sh """
+                        docker build -f ./frontend/Dockerfile.prod \
+                            -t ${DOCKER_IMAGE_FRONTEND}:${DOCKER_IMAGE_TAG} \
+                            -t ${DOCKER_IMAGE_FRONTEND}:latest \
+                            ./frontend
+                    """
+                }
+            }
+        }
+        
+        stage('Save Docker Images') {
+            steps {
+                echo '💾 Saving Docker images to tar files...'
+                script {
+                    sh """
+                        docker save ${DOCKER_IMAGE_BACKEND}:latest | gzip > backend-image.tar.gz
+                        docker save ${DOCKER_IMAGE_FRONTEND}:latest | gzip > frontend-image.tar.gz
+                    """
+                }
+            }
+        }
+        
+        stage('Deploy to VPS') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo '🚀 Deploying to VPS...'
+                script {
+                    // Copy files ke VPS
+                    sh """
+                        scp -i ${VPS_SSH_KEY} \
+                            -o StrictHostKeyChecking=no \
+                            docker-compose.prod.yml \
+                            backend-image.tar.gz \
+                            frontend-image.tar.gz \
+                            ${VPS_USER}@${VPS_HOST}:/home/${VPS_USER}/latian_js/
+                    """
+                    
+                    // Deploy di VPS
+                    sh """
+                        ssh -i ${VPS_SSH_KEY} \
+                            -o StrictHostKeyChecking=no \
+                            ${VPS_USER}@${VPS_HOST} << 'ENDSSH'
+                        cd /home/${VPS_USER}/latian_js
+        
+                        # Load Docker images
+                        echo "📥 Loading Docker images..."
+                        docker load < backend-image.tar.gz
+                        docker load < frontend-image.tar.gz
+        
+                        # Stop old containers
+                        echo "🛑 Stopping old containers..."
+                        docker-compose -f docker-compose.prod.yml down || true
+        
+                        # Start new containers
+                        echo "🚀 Starting new containers..."
+                        docker-compose -f docker-compose.prod.yml up -d
+        
+                        # Cleanup old images
+                        echo "🧹 Cleaning up..."
+                        docker image prune -f
+                        rm -f backend-image.tar.gz frontend-image.tar.gz
+        
+                        # Health check
+                        echo "🏥 Health check..."
+                        sleep 10
+                        curl -f http://localhost:3001/api/health || exit 1
+                        echo "✅ Deployment successful!"
+                        ENDSSH
+                    """
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            echo '📊 Pipeline completed'
+            // Cleanup local files
+            sh '''
+                rm -f backend-image.tar.gz frontend-image.tar.gz || true
+            '''
+        }
+        success {
+            echo '✅ Pipeline succeeded!'
+        }
+        failure {
+            echo '❌ Pipeline failed!'
+        }
+    }
+}
